@@ -1,114 +1,156 @@
 #!/usr/bin/env python3
-import subprocess
-import pandas as pd
 import argparse
-import sys
 import os
+import subprocess
+import sys
+
+import pandas as pd
 import psutil
 import pyfiglet
 
-# Define the default directory for downloads
-default_dir = os.path.join(os.getcwd(), 'tmp_srahunter')
-# Define the file to track processed SRA IDs
-processed_file_path = os.path.join(default_dir, 'processed_sra_ids.txt')
+
+default_dir = os.path.join(os.getcwd(), "tmp_srahunter")
+processed_file_path = os.path.join(default_dir, "processed_sra_ids.txt")
+
 
 def print_ascii_art():
-    """Prints ASCII art for srahunter."""
+    """Print the SRAhunter banner."""
     print(pyfiglet.figlet_format("srahunter"))
 
+
 def load_processed_ids():
-    """Loads the list of already processed SRA IDs."""
-    if os.path.exists(processed_file_path):
-        with open(processed_file_path, 'r') as file:
-            return set(line.strip() for line in file)
+    """Load accessions that were converted successfully."""
+    if os.path.isfile(processed_file_path):
+        with open(processed_file_path, encoding="utf-8") as file:
+            return {line.strip() for line in file}
     return set()
 
+
 def save_processed_id(sra_id):
-    """Saves a processed SRA ID to the tracker file."""
-    with open(processed_file_path, 'a') as file:
+    """Record an accession after successful FASTQ conversion."""
+    with open(processed_file_path, "a", encoding="utf-8") as file:
         file.write(f"{sra_id}\n")
 
+
 def main(args):
-    """Handles the main downloading logic."""
+    """Download SRA runs and convert them to FASTQ."""
     print(f"Downloading with list: {args.list}")
     print(f"Number of threads: {args.t}")
     print(f"Download path: {args.path}")
     print(f"Max size: {args.maxsize}")
     print(f"Output directory: {args.outdir}")
 
-    # Validate the accession list file
     if not os.path.isfile(args.list):
-        print(f"Error: The specified file '{args.list}' does not exist.")
+        print(f"Error: The specified file '{args.list}' does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    # Validate the number of threads
     if args.t < 1:
-        print("Error: Number of threads must be at least 1.")
+        print("Error: Number of threads must be at least 1.", file=sys.stderr)
         sys.exit(1)
 
-    # Reading SRA numbers and skipping lines that contain 'acc'
-    sra_numbers = pd.read_table(args.list, header=None, names=["sra_id"])
-    sra_numbers = sra_numbers[~sra_numbers['sra_id'].str.contains('acc')]
-
-    if sra_numbers.empty:
-        print("Error: No valid SRA IDs found in the input list.")
+    try:
+        sra_numbers = pd.read_table(
+            args.list, header=None, names=["sra_id"], dtype=str
+        )
+    except pd.errors.EmptyDataError:
+        print("Error: The accession list is empty.", file=sys.stderr)
         sys.exit(1)
 
-    # Load the list of already processed IDs
+    accessions = sra_numbers["sra_id"].dropna().str.strip()
+    accessions = accessions[
+        accessions.str.fullmatch(r"(?:SRR|ERR|DRR)[0-9]+")
+    ]
+
+    if accessions.empty:
+        print("Error: No valid run accessions found in the input list.", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        os.makedirs(args.path, exist_ok=True)
+        os.makedirs(args.outdir, exist_ok=True)
+        os.makedirs(default_dir, exist_ok=True)
+        available_space_gb = psutil.disk_usage(args.path).free / (1024 ** 3)
+    except OSError as error:
+        print(f"Error preparing download directories: {error}", file=sys.stderr)
+        sys.exit(1)
+
+    minimum_space_gb = 20
+    if available_space_gb < minimum_space_gb:
+        print(
+            f"Error: Less than {minimum_space_gb} GiB free in '{args.path}'.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     processed_ids = load_processed_ids()
 
-    # Define the minimum required free space in gigabytes
-    MINIMUM_SPACE_GB = 20
-    # Get the available disk space on the root ("/") partition in bytes
-    try:
-        available_space_bytes = psutil.disk_usage(args.path).free
-    except FileNotFoundError:
-        print(f"Error: Download path '{args.path}' does not exist.")
-        sys.exit(1)    
-    # Convert available space to gigabytes
-    available_space_gb = available_space_bytes / (1024 ** 3)
-    # Check if available space is less than the minimum required
-    if available_space_gb < MINIMUM_SPACE_GB:
-        print("Less than 20 Gigabytes of space on device. Dangerous to continue. Script will be stopped.")
-        sys.exit(1)
-
-    for sra_id in sra_numbers["sra_id"]:
+    for sra_id in accessions:
         if sra_id in processed_ids:
             print(f"Skipping already processed SRA ID: {sra_id}")
             continue
 
-        print(f"Currently downloading: {sra_id}")
-        prefetch_cmd = f"prefetch -p -X {args.maxsize} {sra_id} --output-file {args.path}/{sra_id}.sra"
-        print(f"The command used was: {prefetch_cmd}")
-        subprocess.call(prefetch_cmd, shell=True)
+        run_dir = os.path.join(args.path, sra_id)
+        print(f"Currently downloading: {sra_id}", flush=True)
 
-        print(f"Generating fastq for: {sra_id}")
-        fasterq_dump_cmd = f"fasterq-dump --skip-technical -p -e {args.t} {args.path}/{sra_id}.sra --outdir {args.outdir}"
-        print(f"The command used was: {fasterq_dump_cmd}")
-        result = subprocess.call(fasterq_dump_cmd, shell=True)
+        prefetch = subprocess.run([
+            "prefetch",
+            "-p",
+            "-X", str(args.maxsize),
+            "-O", run_dir,
+            sra_id,
+        ])
+        if prefetch.returncode != 0:
+            print(
+                f"Prefetch failed for {sra_id} (exit code {prefetch.returncode}).",
+                file=sys.stderr,
+            )
+            continue
 
-        # Check if fasterq-dump was successful
-        if result == 0:
-            print(f"Processing {sra_id} completed successfully.")
-            save_processed_id(sra_id)  # Mark as processed
-            # Remove the .sra file to save space
-            sra_file_path = os.path.join(args.path, f"{sra_id}.sra")
-            if os.path.exists(sra_file_path):
-                os.remove(sra_file_path)
-                print(f"Removed .sra file for: {sra_id}")
-        else:
-            print(f"Error in processing {sra_id}, skipping...")
+        print(f"Generating FASTQ for: {sra_id}", flush=True)
+        fasterq = subprocess.run([
+            "fasterq-dump",
+            "--skip-technical",
+            "-p",
+            "-e", str(args.t),
+            "--outdir", args.outdir,
+            run_dir,
+        ])
+        if fasterq.returncode != 0:
+            print(
+                f"fasterq-dump failed for {sra_id} (exit code {fasterq.returncode}).",
+                file=sys.stderr,
+            )
+            continue
+
+        save_processed_id(sra_id)
+        processed_ids.add(sra_id)
+        print(f"Processing {sra_id} completed successfully.")
+
+        sra_file_path = os.path.join(run_dir, f"{sra_id}.sra")
+        if os.path.isfile(sra_file_path):
+            os.remove(sra_file_path)
+            print(f"Removed .sra file for: {sra_id}")
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='srahunter: Download and dump files using an accession list from SRA')
-    parser.add_argument('--list', '-i', required=True, help='Accession list from SRA (file path)')
-    parser.add_argument('-t', type=int, default=6, help='Number of threads (default: 6)')
-    parser.add_argument('--download-path', '-p', default=default_dir, help='Path to download .sra files (default: current directory/tmp_srahunter)')
-    parser.add_argument('--max-size', '-ms', default="50G", help='Max size of each sra file (default: 50G)')
-    parser.add_argument('--output-dir', '-o', default=os.getcwd(), help='Path to output .fastq files (default: current directory)')
-    args = parser.parse_args()
-
-    # Create the download directory if it doesn't exist
-    os.makedirs(args.download_path, exist_ok=True)
-
-    main(args)
+    parser = argparse.ArgumentParser(
+        description="Download SRA runs and convert them to FASTQ."
+    )
+    parser.add_argument("--list", "-i", required=True, help="Accession list file")
+    parser.add_argument("-t", type=int, default=6, help="Number of threads (default: 6)")
+    parser.add_argument(
+        "--download-path", "--path", "-p",
+        dest="path", default=default_dir,
+        help="Directory for SRA downloads (default: ./tmp_srahunter)",
+    )
+    parser.add_argument(
+        "--max-size", "--maxsize", "-ms",
+        dest="maxsize", default="50G",
+        help="Maximum size per download (default: 50G)",
+    )
+    parser.add_argument(
+        "--output-dir", "--outdir", "-o",
+        dest="outdir", default=os.getcwd(),
+        help="FASTQ output directory (default: current directory)",
+    )
+    main(parser.parse_args())
