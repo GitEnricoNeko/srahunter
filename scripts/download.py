@@ -106,14 +106,28 @@ def main(args):
             )
             continue
 
-        print(f"Generating FASTQ for: {sra_id}", flush=True)
+        # Prefetch can create an additional accession directory under run_dir.
+        sra_name = f"{sra_id}.sra"
+        sra_file_path = os.path.join(run_dir, sra_id, sra_name)
+        if not os.path.isfile(sra_file_path):
+            sra_file_path = os.path.join(run_dir, sra_name)
+
+        if not os.path.isfile(sra_file_path):
+            print(
+                f"Error: Could not find {sra_name} in '{run_dir}' "
+                f"or '{os.path.join(run_dir, sra_id)}'.",
+                file=sys.stderr,
+            )
+            continue
+
+        print(f"Generating FASTQ for {sra_id} from {sra_file_path}", flush=True)
         fasterq = subprocess.run([
             "fasterq-dump",
             "--skip-technical",
             "-p",
             "-e", str(args.t),
             "--outdir", args.outdir,
-            run_dir,
+            sra_file_path,
         ])
         if fasterq.returncode != 0:
             print(
@@ -126,7 +140,6 @@ def main(args):
         processed_ids.add(sra_id)
         print(f"Processing {sra_id} completed successfully.")
 
-        sra_file_path = os.path.join(run_dir, f"{sra_id}.sra")
         if os.path.isfile(sra_file_path):
             os.remove(sra_file_path)
             print(f"Removed .sra file for: {sra_id}")
